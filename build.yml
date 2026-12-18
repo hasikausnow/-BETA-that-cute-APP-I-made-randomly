@@ -1,0 +1,885 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: subosito/flutter-action@v2
+        with: { channel: stable }
+      - name: Create project
+        run: flutter create --platforms=android --org com.cute --project-name cute_studio .
+      - name: Write app source
+        run: |
+          mkdir -p $(dirname pubspec.yaml)
+          cat > pubspec.yaml <<'__EOF__'
+          name: cute_studio
+          description: Anime character maker + cute offline music player.
+          publish_to: none
+          version: 1.0.0+1
+          environment:
+            sdk: ">=3.3.0 <4.0.0"
+          dependencies:
+            flutter:
+              sdk: flutter
+            provider: ^6.1.2
+            shared_preferences: ^2.3.3
+            http: ^1.2.2
+            just_audio: ^0.9.42
+            path_provider: ^2.1.5
+            file_picker: ^8.1.6
+            google_fonts: ^6.2.1
+            share_plus: ^10.1.4
+            just_audio_background: ^0.0.1-beta.13
+            permission_handler: ^11.3.1
+          flutter:
+            uses-material-design: true
+          __EOF__
+          mkdir -p $(dirname lib/create_page.dart)
+          cat > lib/create_page.dart <<'__EOF__'
+          import 'dart:io';
+          import 'package:flutter/material.dart';
+          import 'package:provider/provider.dart';
+          import 'package:share_plus/share_plus.dart';
+          import 'services.dart';
+          import 'state.dart';
+
+          class CreatePage extends StatefulWidget {
+            const CreatePage({super.key});
+            @override
+            State<CreatePage> createState() => _CreatePageState();
+          }
+
+          class _CreatePageState extends State<CreatePage> {
+            final theme = TextEditingController(), character = TextEditingController(), prop = TextEditingController(),
+                pose = TextEditingController(), bg = TextEditingController();
+            String gender = 'girl';
+            bool busy = false;
+            String? last;
+
+            Widget field(String label, TextEditingController c, String hint) => Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: TextField(
+                    controller: c,
+                    decoration: InputDecoration(labelText: label, hintText: hint, filled: true, border: OutlineInputBorder(borderRadius: BorderRadius.circular(20), borderSide: BorderSide.none)),
+                  ),
+                );
+
+            Future<void> generate() async {
+              final s = context.read<AppState>();
+              setState(() => busy = true);
+              try {
+                final prompt = buildPrompt(theme: theme.text, character: character.text, prop: prop.text, pose: pose.text, background: bg.text, gender: gender);
+                final bytes = await generateImage(s, prompt);
+                final path = await saveImage(bytes);
+                s.addGallery(path);
+                setState(() => last = path);
+              } catch (e) {
+                if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
+              } finally {
+                if (mounted) setState(() => busy = false);
+              }
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              final s = context.watch<AppState>();
+              return ListView(padding: const EdgeInsets.all(16), children: [
+                field('Theme', theme, 'fantasy, cyberpunk, cozy cafe...'),
+                field('Character', character, 'cat-ear girl with pink hair, knight...'),
+                field('Prop', prop, 'umbrella, guitar, bubble tea...'),
+                field('Pose', pose, 'waving, sitting, jumping...'),
+                field('Background', bg, 'cherry blossoms, night city...'),
+                SegmentedButton<String>(
+                  segments: const [
+                    ButtonSegment(value: 'girl', label: Text('Girl'), icon: Icon(Icons.female)),
+                    ButtonSegment(value: 'boy', label: Text('Boy'), icon: Icon(Icons.male)),
+                    ButtonSegment(value: 'neutral', label: Text('Neutral'), icon: Icon(Icons.transgender)),
+                  ],
+                  selected: {gender},
+                  onSelectionChanged: (v) => setState(() => gender = v.first),
+                ),
+                const SizedBox(height: 14),
+                FilledButton.icon(
+                  onPressed: busy ? null : generate,
+                  icon: busy ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)) : const Icon(Icons.auto_awesome),
+                  label: Text(busy ? 'Drawing... (can take ~30s)' : 'Generate character'),
+                ),
+                if (last != null) ...[
+                  const SizedBox(height: 16),
+                  ClipRRect(borderRadius: BorderRadius.circular(24), child: Image.file(File(last!))),
+                  const SizedBox(height: 8),
+                  Row(children: [
+                    Expanded(child: FilledButton.tonalIcon(
+                      onPressed: () { s.setProfile(last!); ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Profile picture updated 💖'))); },
+                      icon: const Icon(Icons.account_circle), label: const Text('Set as profile'))),
+                    const SizedBox(width: 8),
+                    IconButton.filledTonal(onPressed: () => Share.shareXFiles([XFile(last!)]), icon: const Icon(Icons.share)),
+                  ]),
+                ],
+                if (s.gallery.isNotEmpty) ...[
+                  const SizedBox(height: 20),
+                  Text('Gallery', style: Theme.of(context).textTheme.titleMedium),
+                  const SizedBox(height: 8),
+                  SizedBox(
+                    height: 90,
+                    child: ListView(scrollDirection: Axis.horizontal, children: [
+                      for (final p in s.gallery.where((p) => File(p).existsSync()))
+                        GestureDetector(
+                          onTap: () => setState(() => last = p),
+                          child: Padding(padding: const EdgeInsets.only(right: 8), child: ClipRRect(borderRadius: BorderRadius.circular(16), child: Image.file(File(p), width: 70, height: 90, fit: BoxFit.cover))),
+                        ),
+                    ]),
+                  ),
+                ],
+              ]);
+            }
+          }
+          __EOF__
+          mkdir -p $(dirname lib/main.dart)
+          cat > lib/main.dart <<'__EOF__'
+          import 'dart:io';
+          import 'package:flutter/material.dart';
+          import 'package:google_fonts/google_fonts.dart';
+          import 'package:just_audio_background/just_audio_background.dart';
+          import 'package:permission_handler/permission_handler.dart';
+          import 'package:provider/provider.dart';
+          import 'state.dart';
+          import 'create_page.dart';
+          import 'music_page.dart';
+          import 'settings_page.dart';
+          import 'player_page.dart';
+
+          void main() async {
+            WidgetsFlutterBinding.ensureInitialized();
+            await JustAudioBackground.init(
+              androidNotificationChannelId: 'com.cute.studio.audio',
+              androidNotificationChannelName: 'Cute Studio playback 🎀',
+              androidNotificationOngoing: true,
+              notificationColor: const Color(0xFFFF8FB8),
+            );
+            try { await Permission.notification.request(); } catch (_) {}
+            final s = AppState();
+            await s.load();
+            runApp(ChangeNotifierProvider.value(value: s, child: const CuteApp()));
+          }
+
+          ThemeData buildTheme(AppState s) {
+            final scheme = ColorScheme.fromSeed(seedColor: Color(s.colorValue));
+            final base = ThemeData(useMaterial3: true, colorScheme: scheme, scaffoldBackgroundColor: scheme.surface);
+            switch (s.font) {
+              case AppFont.cute:
+                return base.copyWith(textTheme: GoogleFonts.baloo2TextTheme(base.textTheme));
+              case AppFont.imported:
+                return base.copyWith(textTheme: base.textTheme.apply(fontFamily: s.fontFamily));
+              case AppFont.defaults:
+                return base;
+            }
+          }
+
+          class CuteApp extends StatelessWidget {
+            const CuteApp({super.key});
+            @override
+            Widget build(BuildContext context) {
+              final s = context.watch<AppState>();
+              return MaterialApp(title: 'Cute Studio', debugShowCheckedModeBanner: false, theme: buildTheme(s), home: const Home());
+            }
+          }
+
+          class Home extends StatefulWidget {
+            const Home({super.key});
+            @override
+            State<Home> createState() => _HomeState();
+          }
+
+          class _HomeState extends State<Home> {
+            int tab = 0;
+            @override
+            Widget build(BuildContext context) {
+              final s = context.watch<AppState>();
+              return Scaffold(
+                appBar: AppBar(
+                  title: Text(['Create ✨', 'Music 🎵', 'Style 🎀'][tab]),
+                  actions: [
+                    Padding(
+                      padding: const EdgeInsets.only(right: 12),
+                      child: CircleAvatar(
+                        backgroundImage: (s.profilePath != null && File(s.profilePath!).existsSync()) ? FileImage(File(s.profilePath!)) : null,
+                        child: s.profilePath == null ? const Icon(Icons.person) : null,
+                      ),
+                    ),
+                  ],
+                ),
+                body: IndexedStack(index: tab, children: const [CreatePage(), MusicPage(), SettingsPage()]),
+                bottomNavigationBar: Column(mainAxisSize: MainAxisSize.min, children: [
+                  if (s.current != null) const MiniPlayer(),
+                  NavigationBar(
+                    selectedIndex: tab,
+                    onDestinationSelected: (i) => setState(() => tab = i),
+                    destinations: const [
+                      NavigationDestination(icon: Icon(Icons.auto_awesome), label: 'Create'),
+                      NavigationDestination(icon: Icon(Icons.library_music), label: 'Music'),
+                      NavigationDestination(icon: Icon(Icons.palette), label: 'Style'),
+                    ],
+                  ),
+                ]),
+              );
+            }
+          }
+          __EOF__
+          mkdir -p $(dirname lib/music_page.dart)
+          cat > lib/music_page.dart <<'__EOF__'
+          import 'dart:io';
+          import 'package:file_picker/file_picker.dart';
+          import 'package:flutter/material.dart';
+          import 'package:provider/provider.dart';
+          import 'services.dart';
+          import 'state.dart';
+          import 'player_page.dart';
+
+          class MusicPage extends StatefulWidget {
+            const MusicPage({super.key});
+            @override
+            State<MusicPage> createState() => _MusicPageState();
+          }
+
+          class _MusicPageState extends State<MusicPage> {
+            final busy = <String>{};
+
+            void msg(String t) => ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(t)));
+
+            Future<void> importLink() async {
+              final c = TextEditingController();
+              final link = await showDialog<String>(
+                context: context,
+                builder: (_) => AlertDialog(
+                  title: const Text('Import playlist'),
+                  content: TextField(controller: c, decoration: const InputDecoration(hintText: 'M3U / PLS / RSS link')),
+                  actions: [
+                    TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
+                    FilledButton(onPressed: () => Navigator.pop(context, c.text), child: const Text('Import')),
+                  ],
+                ),
+              );
+              if (link == null || link.trim().isEmpty) return;
+              try {
+                final t = await importPlaylist(link);
+                if (!mounted) return;
+                context.read<AppState>().addTracks(t);
+                msg('Imported ${t.length} tracks 🎶');
+              } catch (e) {
+                msg('$e'.replaceFirst('Exception: ', ''));
+              }
+            }
+
+            Future<void> addFiles() async {
+              final r = await FilePicker.platform.pickFiles(type: FileType.audio, allowMultiple: true);
+              if (r == null || !mounted) return;
+              final d = await subDir('music');
+              final out = <Track>[];
+              for (final f in r.files) {
+                if (f.path == null) continue;
+                final id = newId();
+                final ext = f.name.contains('.') ? f.name.split('.').last : 'mp3';
+                final dest = await File(f.path!).copy('${d.path}/$id.$ext');
+                out.add(Track(id: id, title: f.name.replaceAll(RegExp(r'\.[^.]+$'), ''), path: dest.path));
+              }
+              if (mounted) context.read<AppState>().addTracks(out);
+            }
+
+            Future<void> download(Track t) async {
+              final s = context.read<AppState>();
+              setState(() => busy.add(t.id));
+              try {
+                s.markDownloaded(t, await downloadTrack(t));
+                msg('Saved for offline 💾');
+              } catch (e) {
+                msg('$e'.replaceFirst('Exception: ', ''));
+              } finally {
+                if (mounted) setState(() => busy.remove(t.id));
+              }
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              final s = context.watch<AppState>();
+              return Column(children: [
+                Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Row(children: [
+                    Expanded(child: FilledButton.tonalIcon(onPressed: importLink, icon: const Icon(Icons.link), label: const Text('Import link'))),
+                    const SizedBox(width: 8),
+                    Expanded(child: FilledButton.tonalIcon(onPressed: addFiles, icon: const Icon(Icons.folder_open), label: const Text('Add files'))),
+                  ]),
+                ),
+                if (s.playError != null) Padding(padding: const EdgeInsets.all(8), child: Text(s.playError!, style: TextStyle(color: Theme.of(context).colorScheme.error))),
+                Expanded(
+                  child: s.tracks.isEmpty
+                      ? const Center(child: Text('No songs yet (◕‿◕)\nImport a playlist link or add files!', textAlign: TextAlign.center))
+                      : ListView.builder(
+                          itemCount: s.tracks.length,
+                          itemBuilder: (_, i) {
+                            final t = s.tracks[i];
+                            return ListTile(
+                              selected: s.index == i,
+                              leading: Icon(t.offline ? Icons.download_done : Icons.cloud_outlined),
+                              title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                              subtitle: Text('${t.artist} • ${t.playlist}', maxLines: 1, overflow: TextOverflow.ellipsis),
+                              onTap: () { s.play(i); Navigator.push(context, MaterialPageRoute(builder: (_) => const PlayerPage())); },
+                              trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                                if (!t.offline && t.url != null)
+                                  busy.contains(t.id)
+                                      ? const Padding(padding: EdgeInsets.all(12), child: SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2)))
+                                      : IconButton(icon: const Icon(Icons.download), onPressed: () => download(t)),
+                                IconButton(icon: const Icon(Icons.delete_outline), onPressed: () => s.removeTrack(t)),
+                              ]),
+                            );
+                          },
+                        ),
+                ),
+              ]);
+            }
+          }
+          __EOF__
+          mkdir -p $(dirname lib/player_page.dart)
+          cat > lib/player_page.dart <<'__EOF__'
+          import 'dart:async';
+          import 'dart:math';
+          import 'package:flutter/material.dart';
+          import 'package:provider/provider.dart';
+          import 'state.dart';
+
+          class MiniPlayer extends StatelessWidget {
+            const MiniPlayer({super.key});
+            @override
+            Widget build(BuildContext context) {
+              final s = context.watch<AppState>();
+              final t = s.current!;
+              return Material(
+                color: Theme.of(context).colorScheme.primaryContainer,
+                child: ListTile(
+                  dense: true,
+                  leading: const Text('🎧', style: TextStyle(fontSize: 24)),
+                  title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                  subtitle: Text(t.artist),
+                  onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const PlayerPage())),
+                  trailing: StreamBuilder<bool>(
+                    stream: s.player.playingStream,
+                    builder: (_, sn) => IconButton(
+                      icon: Icon(sn.data == true ? Icons.pause : Icons.play_arrow),
+                      onPressed: () => sn.data == true ? s.player.pause() : s.player.play(),
+                    ),
+                  ),
+                ),
+              );
+            }
+          }
+
+          class PlayerPage extends StatefulWidget {
+            const PlayerPage({super.key});
+            @override
+            State<PlayerPage> createState() => _PlayerPageState();
+          }
+
+          class _PlayerPageState extends State<PlayerPage> with SingleTickerProviderStateMixin {
+            late final AnimationController c = AnimationController(vsync: this, duration: const Duration(seconds: 6));
+            StreamSubscription<bool>? sub;
+
+            @override
+            void initState() {
+              super.initState();
+              final p = context.read<AppState>().player;
+              if (p.playing) c.repeat();
+              sub = p.playingStream.listen((pl) => pl ? c.repeat() : c.stop());
+            }
+
+            @override
+            void dispose() { sub?.cancel(); c.dispose(); super.dispose(); }
+
+            String fmt(Duration d) => '${d.inMinutes}:${(d.inSeconds % 60).toString().padLeft(2, '0')}';
+
+            Widget art(BuildContext ctx, AppState s) {
+              final cs = Theme.of(ctx).colorScheme;
+              switch (s.style) {
+                case PlayerStyle.disc:
+                  return AnimatedBuilder(
+                    animation: c,
+                    builder: (_, __) => Transform.rotate(
+                      angle: c.value * 2 * pi,
+                      child: Container(
+                        width: 260, height: 260,
+                        decoration: const BoxDecoration(shape: BoxShape.circle, gradient: RadialGradient(colors: [Color(0xFF444444), Color(0xFF111111), Color(0xFF333333), Color(0xFF111111)], stops: [0.3, 0.5, 0.75, 1])),
+                        child: Center(child: Container(width: 100, height: 100, decoration: BoxDecoration(shape: BoxShape.circle, color: cs.primary), child: const Center(child: Text('♪', style: TextStyle(fontSize: 44, color: Colors.white))))),
+                      ),
+                    ),
+                  );
+                case PlayerStyle.immersive:
+                  return const Icon(Icons.graphic_eq, size: 160, color: Colors.white70);
+                case PlayerStyle.cute:
+                  return _cuteCard(cs);
+                case PlayerStyle.visualized:
+                  return AnimatedBuilder(
+                    animation: c,
+                    builder: (_, __) => SizedBox(
+                      height: 220,
+                      child: Row(mainAxisAlignment: MainAxisAlignment.center, crossAxisAlignment: CrossAxisAlignment.end, children: [
+                        for (int i = 0; i < 22; i++)
+                          Container(
+                            width: 8, margin: const EdgeInsets.symmetric(horizontal: 3),
+                            height: 20 + 190 * (0.5 + 0.5 * sin(c.value * 2 * pi * (1 + i % 4) + i)).abs(),
+                            decoration: BoxDecoration(color: Color.lerp(cs.primary, cs.tertiary, i / 22), borderRadius: BorderRadius.circular(8)),
+                          ),
+                      ]),
+                    ),
+                  );
+                case PlayerStyle.cuteDecorated:
+                  const stickers = ['✨', '💖', '🌸', '⭐', '🎀', '🍓'];
+                  return AnimatedBuilder(
+                    animation: c,
+                    builder: (_, __) => SizedBox(
+                      width: 320, height: 320,
+                      child: Stack(alignment: Alignment.center, children: [
+                        _cuteCard(cs),
+                        for (int i = 0; i < stickers.length; i++)
+                          Positioned(
+                            left: 160 + 140 * cos(i * pi / 3) - 14,
+                            top: 160 + 140 * sin(i * pi / 3) - 14 + 8 * sin(c.value * 2 * pi * 2 + i),
+                            child: Text(stickers[i], style: const TextStyle(fontSize: 28)),
+                          ),
+                      ]),
+                    ),
+                  );
+              }
+            }
+
+            Widget _cuteCard(ColorScheme cs) => AnimatedBuilder(
+                  animation: c,
+                  builder: (_, __) => Transform.translate(
+                    offset: Offset(0, 6 * sin(c.value * 2 * pi * 4)),
+                    child: Container(
+                      width: 230, height: 230,
+                      decoration: BoxDecoration(color: cs.primaryContainer, borderRadius: BorderRadius.circular(60), boxShadow: [BoxShadow(color: cs.primary.withOpacity(.3), blurRadius: 24, offset: const Offset(0, 10))]),
+                      child: const Center(child: Text('(◕‿◕)♪', style: TextStyle(fontSize: 38))),
+                    ),
+                  ),
+                );
+
+            @override
+            Widget build(BuildContext context) {
+              final s = context.watch<AppState>();
+              final t = s.current;
+              final cs = Theme.of(context).colorScheme;
+              final immersive = s.style == PlayerStyle.immersive;
+              final fg = immersive ? Colors.white : null;
+              if (t == null) return const Scaffold(body: Center(child: Text('Nothing playing')));
+
+              return Scaffold(
+                extendBodyBehindAppBar: immersive,
+                appBar: AppBar(
+                  backgroundColor: immersive ? Colors.transparent : null,
+                  foregroundColor: fg,
+                  title: Text(styleNames[s.style]!),
+                  actions: [
+                    PopupMenuButton<PlayerStyle>(
+                      icon: const Icon(Icons.style),
+                      onSelected: s.setStyle,
+                      itemBuilder: (_) => [for (final e in PlayerStyle.values) PopupMenuItem(value: e, child: Text(styleNames[e]!))],
+                    ),
+                  ],
+                ),
+                body: Container(
+                  decoration: immersive ? BoxDecoration(gradient: LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight, colors: [cs.primary, cs.tertiary, Colors.black87])) : null,
+                  padding: const EdgeInsets.all(24),
+                  child: SafeArea(
+                    child: Column(children: [
+                      Expanded(child: Center(child: art(context, s))),
+                      Text(t.title, style: Theme.of(context).textTheme.headlineSmall?.copyWith(color: fg), maxLines: 2, textAlign: TextAlign.center),
+                      Text(t.artist, style: TextStyle(color: fg)),
+                      StreamBuilder<Duration>(
+                        stream: s.player.positionStream,
+                        builder: (_, sn) {
+                          final pos = sn.data ?? Duration.zero;
+                          final dur = s.player.duration ?? Duration.zero;
+                          final maxMs = max(1, dur.inMilliseconds).toDouble();
+                          return Column(children: [
+                            Slider(value: pos.inMilliseconds.toDouble().clamp(0, maxMs), max: maxMs, onChanged: (v) => s.player.seek(Duration(milliseconds: v.toInt()))),
+                            Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [Text(fmt(pos), style: TextStyle(color: fg)), Text(fmt(dur), style: TextStyle(color: fg))]),
+                          ]);
+                        },
+                      ),
+                      Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+                        IconButton(iconSize: 40, color: fg, icon: const Icon(Icons.skip_previous), onPressed: s.prev),
+                        StreamBuilder<bool>(
+                          stream: s.player.playingStream,
+                          builder: (_, sn) => IconButton.filled(
+                            iconSize: 44,
+                            icon: Icon(sn.data == true ? Icons.pause : Icons.play_arrow),
+                            onPressed: () => sn.data == true ? s.player.pause() : s.player.play(),
+                          ),
+                        ),
+                        IconButton(iconSize: 40, color: fg, icon: const Icon(Icons.skip_next), onPressed: s.next),
+                      ]),
+                    ]),
+                  ),
+                ),
+              );
+            }
+          }
+          __EOF__
+          mkdir -p $(dirname lib/services.dart)
+          cat > lib/services.dart <<'__EOF__'
+          import 'dart:convert';
+          import 'dart:io';
+          import 'dart:typed_data';
+          import 'package:http/http.dart' as http;
+          import 'package:path_provider/path_provider.dart';
+          import 'state.dart';
+
+          Future<Directory> subDir(String name) async {
+            final d = Directory('${(await getApplicationDocumentsDirectory()).path}/$name');
+            if (!d.existsSync()) d.createSync(recursive: true);
+            return d;
+          }
+
+          String _n = DateTime.now().microsecondsSinceEpoch.toString();
+          int _c = 0;
+          String newId() => '${_n}_${_c++}';
+
+          String buildPrompt({required String theme, required String character, required String prop, required String pose, required String background, required String gender}) {
+            final g = {'girl': '1girl', 'boy': '1boy'}[gender] ?? '1person, androgynous';
+            final parts = [
+              'masterpiece, best quality, anime style, detailed illustration, vibrant colors',
+              g,
+              if (character.trim().isNotEmpty) character.trim(),
+              if (theme.trim().isNotEmpty) '${theme.trim()} theme',
+              if (prop.trim().isNotEmpty) 'holding ${prop.trim()}',
+              if (pose.trim().isNotEmpty) '${pose.trim()} pose',
+              if (background.trim().isNotEmpty) '${background.trim()} background',
+            ];
+            return parts.join(', ');
+          }
+
+          Future<Uint8List> generateImage(AppState s, String prompt) async {
+            const neg = 'lowres, bad anatomy, extra fingers, blurry, watermark, text, realistic photo';
+            if (s.source == ImgSource.stability) {
+              if (s.apiKey.trim().isEmpty) throw Exception('Add your Stability API key in Style settings.');
+              final req = http.MultipartRequest('POST', Uri.parse('https://api.stability.ai/v2beta/stable-image/generate/core'))
+                ..headers['authorization'] = 'Bearer ${s.apiKey.trim()}'
+                ..headers['accept'] = 'image/*'
+                ..fields['prompt'] = prompt
+                ..fields['negative_prompt'] = neg
+                ..fields['output_format'] = 'png'
+                ..fields['aspect_ratio'] = '2:3';
+              final res = await http.Response.fromStream(await req.send()).timeout(const Duration(seconds: 120));
+              if (res.statusCode != 200) throw Exception('Stability error ${res.statusCode}');
+              return res.bodyBytes;
+            }
+            final uri = Uri.https('image.pollinations.ai', '/prompt/${prompt.replaceAll('/', ' ')}', {
+              'width': '768', 'height': '1024', 'nologo': 'true', 'seed': '${DateTime.now().millisecondsSinceEpoch % 100000}'
+            });
+            final res = await http.get(uri).timeout(const Duration(seconds: 120));
+            if (res.statusCode != 200) throw Exception('Image service error ${res.statusCode}');
+            return res.bodyBytes;
+          }
+
+          Future<String> saveImage(Uint8List bytes) async {
+            final d = await subDir('gallery');
+            final f = File('${d.path}/${DateTime.now().millisecondsSinceEpoch}.png');
+            await f.writeAsBytes(bytes);
+            return f.path;
+          }
+
+          Future<String> downloadTrack(Track t) async {
+            final d = await subDir('music');
+            final res = await http.get(Uri.parse(t.url!)).timeout(const Duration(minutes: 5));
+            if (res.statusCode != 200) throw Exception('Download failed (${res.statusCode})');
+            final f = File('${d.path}/${t.id}.mp3');
+            await f.writeAsBytes(res.bodyBytes);
+            return f.path;
+          }
+
+          /// Imports playlists from M3U/M3U8, PLS, or RSS/podcast feed links.
+          Future<List<Track>> importPlaylist(String link) async {
+            final uri = Uri.parse(link.trim());
+            final host = uri.host.toLowerCase();
+            const blocked = ['spotify.com', 'youtube.com', 'youtu.be', 'music.apple.com', 'soundcloud.com', 'deezer.com'];
+            if (blocked.any(host.endsWith)) {
+              throw Exception('Streaming-service links can\'t be downloaded (their terms forbid it). Use an M3U/PLS/RSS link, or add your own audio files.');
+            }
+            final res = await http.get(uri).timeout(const Duration(seconds: 30));
+            if (res.statusCode != 200) throw Exception('Could not open link (${res.statusCode})');
+            final body = utf8.decode(res.bodyBytes, allowMalformed: true);
+            final name = uri.pathSegments.isNotEmpty && uri.pathSegments.last.isNotEmpty ? uri.pathSegments.last : host;
+            final out = <Track>[];
+
+            if (body.contains('<rss') || body.contains('<feed')) {
+              final items = RegExp(r'<item>(.*?)</item>', dotAll: true).allMatches(body);
+              for (final m in items) {
+                final it = m.group(1)!;
+                final title = RegExp(r'<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>', dotAll: true).firstMatch(it)?.group(1)?.trim();
+                final url = RegExp(r'<enclosure[^>]*url="([^"]+)"').firstMatch(it)?.group(1);
+                if (url != null) out.add(Track(id: newId(), title: title ?? 'Episode', playlist: name, url: url.replaceAll('&amp;', '&')));
+              }
+            } else if (body.contains('[playlist]')) {
+              final files = <int, String>{}, titles = <int, String>{};
+              for (final l in body.split('\n')) {
+                final m = RegExp(r'^(File|Title)(\d+)=(.*)$', caseSensitive: false).firstMatch(l.trim());
+                if (m == null) continue;
+                (m.group(1)!.toLowerCase() == 'file' ? files : titles)[int.parse(m.group(2)!)] = m.group(3)!;
+              }
+              files.forEach((i, u) => out.add(Track(id: newId(), title: titles[i] ?? 'Track $i', playlist: name, url: u)));
+            } else {
+              String? title, artist;
+              for (final raw in body.split('\n')) {
+                final l = raw.trim();
+                if (l.isEmpty) continue;
+                if (l.startsWith('#EXTINF')) {
+                  final info = l.contains(',') ? l.substring(l.indexOf(',') + 1) : '';
+                  if (info.contains(' - ')) {
+                    artist = info.split(' - ').first.trim();
+                    title = info.substring(info.indexOf(' - ') + 3).trim();
+                  } else { title = info; artist = null; }
+                } else if (!l.startsWith('#')) {
+                  final u = uri.resolve(l).toString();
+                  out.add(Track(id: newId(), title: (title?.isNotEmpty ?? false) ? title! : Uri.parse(u).pathSegments.last, artist: artist ?? 'Unknown', playlist: name, url: u));
+                  title = null; artist = null;
+                }
+              }
+            }
+            if (out.isEmpty) throw Exception('No tracks found in that link.');
+            return out;
+          }
+          __EOF__
+          mkdir -p $(dirname lib/settings_page.dart)
+          cat > lib/settings_page.dart <<'__EOF__'
+          import 'dart:io';
+          import 'package:file_picker/file_picker.dart';
+          import 'package:flutter/material.dart';
+          import 'package:provider/provider.dart';
+          import 'services.dart';
+          import 'state.dart';
+
+          class SettingsPage extends StatelessWidget {
+            const SettingsPage({super.key});
+
+            static const colors = [0xFFFF8FB8, 0xFFB388FF, 0xFF80D8FF, 0xFF69F0AE, 0xFFFFD54F, 0xFFFF8A65, 0xFF90A4AE, 0xFFE53935];
+
+            Widget title(BuildContext c, String t) => Padding(padding: const EdgeInsets.only(top: 18, bottom: 8), child: Text(t, style: Theme.of(c).textTheme.titleMedium));
+
+            @override
+            Widget build(BuildContext context) {
+              final s = context.watch<AppState>();
+              return ListView(padding: const EdgeInsets.all(16), children: [
+                title(context, 'UI color'),
+                Wrap(spacing: 10, runSpacing: 10, children: [
+                  for (final c in colors)
+                    GestureDetector(
+                      onTap: () => s.setColor(c),
+                      child: CircleAvatar(radius: 22, backgroundColor: Color(c), child: s.colorValue == c ? const Icon(Icons.check, color: Colors.white) : null),
+                    ),
+                ]),
+                title(context, 'Player design style'),
+                Wrap(spacing: 8, children: [
+                  for (final e in PlayerStyle.values) ChoiceChip(label: Text(styleNames[e]!), selected: s.style == e, onSelected: (_) => s.setStyle(e)),
+                ]),
+                title(context, 'Font'),
+                SegmentedButton<AppFont>(
+                  segments: const [
+                    ButtonSegment(value: AppFont.cute, label: Text('Cute')),
+                    ButtonSegment(value: AppFont.defaults, label: Text('Default')),
+                    ButtonSegment(value: AppFont.imported, label: Text('Imported')),
+                  ],
+                  selected: {s.font},
+                  onSelectionChanged: (v) => s.setFont(v.first),
+                ),
+                const SizedBox(height: 8),
+                OutlinedButton.icon(
+                  icon: const Icon(Icons.upload_file),
+                  label: Text(s.fontPath == null ? 'Import font (.ttf / .otf)' : 'Replace imported font'),
+                  onPressed: () async {
+                    final r = await FilePicker.platform.pickFiles(type: FileType.custom, allowedExtensions: ['ttf', 'otf']);
+                    if (r?.files.single.path == null) return;
+                    final d = await subDir('fonts');
+                    final f = await File(r!.files.single.path!).copy('${d.path}/${DateTime.now().millisecondsSinceEpoch}_${r.files.single.name}');
+                    await s.importFont(f.path);
+                  },
+                ),
+                title(context, 'AI image source'),
+                SegmentedButton<ImgSource>(
+                  segments: const [
+                    ButtonSegment(value: ImgSource.pollinations, label: Text('Free')),
+                    ButtonSegment(value: ImgSource.stability, label: Text('My API key')),
+                  ],
+                  selected: {s.source},
+                  onSelectionChanged: (v) => s.setSource(v.first),
+                ),
+                if (s.source == ImgSource.stability) ...[
+                  const SizedBox(height: 8),
+                  TextFormField(
+                    initialValue: s.apiKey,
+                    obscureText: true,
+                    decoration: const InputDecoration(labelText: 'Stability AI API key', border: OutlineInputBorder()),
+                    onChanged: s.setKey,
+                  ),
+                ],
+              ]);
+            }
+          }
+          __EOF__
+          mkdir -p $(dirname lib/state.dart)
+          cat > lib/state.dart <<'__EOF__'
+          import 'dart:convert';
+          import 'dart:io';
+          import 'package:flutter/material.dart';
+          import 'package:just_audio/just_audio.dart';
+          import 'package:just_audio_background/just_audio_background.dart';
+          import 'package:shared_preferences/shared_preferences.dart';
+
+          enum PlayerStyle { disc, immersive, cute, visualized, cuteDecorated }
+          enum AppFont { cute, defaults, imported }
+          enum ImgSource { pollinations, stability }
+
+          const styleNames = {
+            PlayerStyle.disc: 'Disc',
+            PlayerStyle.immersive: 'Immersive',
+            PlayerStyle.cute: 'Cute',
+            PlayerStyle.visualized: 'Visualized',
+            PlayerStyle.cuteDecorated: 'Cute decorated',
+          };
+
+          class Track {
+            String id, title, artist, playlist;
+            String? url, path;
+            Track({required this.id, required this.title, this.artist = 'Unknown', this.playlist = 'Library', this.url, this.path});
+            bool get offline => path != null && File(path!).existsSync();
+            Map<String, dynamic> toJson() => {'id': id, 'title': title, 'artist': artist, 'playlist': playlist, 'url': url, 'path': path};
+            factory Track.fromJson(Map<String, dynamic> j) => Track(
+                id: j['id'], title: j['title'], artist: j['artist'] ?? 'Unknown', playlist: j['playlist'] ?? 'Library', url: j['url'], path: j['path']);
+          }
+
+          class AppState extends ChangeNotifier {
+            late SharedPreferences _p;
+            int colorValue = 0xFFFF8FB8;
+            PlayerStyle style = PlayerStyle.disc;
+            AppFont font = AppFont.cute;
+            String? fontPath;
+            String fontFamily = 'ImportedFont';
+            ImgSource source = ImgSource.pollinations;
+            String apiKey = '';
+            String? profilePath;
+            List<String> gallery = [];
+            List<Track> tracks = [];
+            final player = AudioPlayer();
+            int? index;
+            String? playError;
+
+            Track? get current => (index == null || index! >= tracks.length) ? null : tracks[index!];
+
+            Future<void> load() async {
+              _p = await SharedPreferences.getInstance();
+              colorValue = _p.getInt('color') ?? colorValue;
+              style = PlayerStyle.values[_p.getInt('style') ?? 0];
+              font = AppFont.values[_p.getInt('font') ?? 0];
+              fontPath = _p.getString('fontPath');
+              source = ImgSource.values[_p.getInt('source') ?? 0];
+              apiKey = _p.getString('apiKey') ?? '';
+              profilePath = _p.getString('profile');
+              gallery = _p.getStringList('gallery') ?? [];
+              tracks = (_p.getStringList('tracks') ?? []).map((e) => Track.fromJson(jsonDecode(e))).toList();
+              await _loadFont();
+              player.currentIndexStream.listen((i) {
+                if (i != null && i != index) { index = i; notifyListeners(); }
+              });
+            }
+
+            Future<void> _loadFont() async {
+              if (fontPath != null && File(fontPath!).existsSync()) {
+                fontFamily = 'ImportedFont${DateTime.now().millisecondsSinceEpoch}';
+                final l = FontLoader(fontFamily)..addFont(File(fontPath!).readAsBytes().then((b) => ByteData.sublistView(b)));
+                await l.load();
+              }
+            }
+
+            void _saveTracks() => _p.setStringList('tracks', tracks.map((t) => jsonEncode(t.toJson())).toList());
+
+            void setColor(int v) { colorValue = v; _p.setInt('color', v); notifyListeners(); }
+            void setStyle(PlayerStyle v) { style = v; _p.setInt('style', v.index); notifyListeners(); }
+            Future<void> setFont(AppFont v) async {
+              font = v; _p.setInt('font', v.index);
+              if (v == AppFont.imported) await _loadFont();
+              notifyListeners();
+            }
+            Future<void> importFont(String path) async {
+              fontPath = path; _p.setString('fontPath', path);
+              await setFont(AppFont.imported);
+            }
+            void setSource(ImgSource v) { source = v; _p.setInt('source', v.index); notifyListeners(); }
+            void setKey(String v) { apiKey = v; _p.setString('apiKey', v); }
+            void setProfile(String path) { profilePath = path; _p.setString('profile', path); notifyListeners(); }
+            void addGallery(String path) { gallery.insert(0, path); _p.setStringList('gallery', gallery); notifyListeners(); }
+
+            void addTracks(List<Track> t) { tracks.addAll(t); _saveTracks(); notifyListeners(); }
+            void markDownloaded(Track t, String path) { t.path = path; _saveTracks(); notifyListeners(); }
+            void removeTrack(Track t) {
+              if (t.path != null) { try { File(t.path!).deleteSync(); } catch (_) {} }
+              if (current == t) { player.stop(); index = null; }
+              tracks.remove(t); _saveTracks(); notifyListeners();
+            }
+
+            AudioSource _source(Track t, Uri? art) {
+              final tag = MediaItem(id: t.id, title: '♪ ${t.title}', artist: '${t.artist} 💖', album: t.playlist, artUri: art);
+              return t.offline ? AudioSource.file(t.path!, tag: tag) : AudioSource.uri(Uri.parse(t.url ?? 'about:blank'), tag: tag);
+            }
+
+            Future<void> play(int i) async {
+              if (i < 0 || i >= tracks.length) return;
+              index = i; playError = null; notifyListeners();
+              try {
+                // Your profile character becomes the notification artwork.
+                final art = (profilePath != null && File(profilePath!).existsSync()) ? Uri.file(profilePath!) : null;
+                await player.setAudioSource(ConcatenatingAudioSource(children: tracks.map((t) => _source(t, art)).toList()), initialIndex: i);
+                await player.setLoopMode(LoopMode.all);
+                player.play();
+              } catch (e) {
+                playError = 'Cannot play (offline and not downloaded?)';
+                notifyListeners();
+              }
+            }
+
+            void next() => player.seekToNext();
+            void prev() => player.seekToPrevious();
+          }
+          __EOF__
+      - name: Permissions + background audio service
+        run: |
+          python3 - <<'PY'
+          p = 'android/app/src/main/AndroidManifest.xml'
+          s = open(p).read()
+          perms = '''<uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.WAKE_LOCK"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              '''
+          svc = '''<service android:name="com.ryanheise.audioservice.AudioService" android:foregroundServiceType="mediaPlayback" android:exported="true">
+                  <intent-filter><action android:name="android.media.browse.MediaBrowserService"/></intent-filter>
+              </service>
+              <receiver android:name="com.ryanheise.audioservice.MediaButtonReceiver" android:exported="true">
+                  <intent-filter><action android:name="android.intent.action.MEDIA_BUTTON"/></intent-filter>
+              </receiver>
+              '''
+          s = s.replace('<application', perms + '<application android:usesCleartextTraffic="true"', 1)
+          s = s.replace('</application>', svc + '</application>', 1)
+          open(p, 'w').write(s)
+          PY
+          F=$(find android/app/src/main -name MainActivity.kt)
+          printf 'package com.cute.cute_studio\n\nimport com.ryanheise.audioservice.AudioServiceActivity\n\nclass MainActivity : AudioServiceActivity()\n' > "$F"
+      - run: flutter pub get
+      - run: flutter build apk --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cute-studio-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
